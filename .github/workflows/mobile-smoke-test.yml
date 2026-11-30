@@ -1,0 +1,325 @@
+# --- Android / iPhone のクラウド動作確認 ---
+#
+# GitHub のクラウド上の仮想マシンで、Androidエミュレータ・iPhoneシミュレータを立ち上げ、
+# アプリを本物の起動処理で動かして、画面のスクリーンショットを撮る。
+# シナリオは app/integration_test/app_smoke_test.dart。
+#
+# 【安全のための決めごと】
+#  - 手動で実行したときだけ動く(push や PR では動かない)。
+#  - リポジトリの読み取り権限だけ(permissions: contents: read)。書き込みはしない。
+#  - シークレット(CLAUDE_CODE_OAUTH_TOKEN など)は一切参照しない。
+#  - 第三者のActionは使わない。使うのは GitHub 公式の actions/checkout と
+#    actions/upload-artifact だけで、コミットIDで固定している。
+#  - Flutter本体は公式リポジトリ(github.com/flutter/flutter)のタグから取得し、
+#    コミットIDが想定どおりか確認してから使う。
+#  - 使うデータは「できたての空の端末」とアプリ同梱の成分表だけ。個人のデータは入らない。
+#  - スクリーンショットはこのリポジトリの Actions の成果物(アーティファクト)として、
+#    リポジトリに権限のある人だけが見られる。3日で自動削除。外部には送らない。
+
+name: Mobile smoke test (manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: '確認する端末(android / ios / both)。iPhoneは無料枠の消費が約10倍なので、普段は android'
+        type: choice
+        options:
+          - android
+          - ios
+          - both
+        default: android
+
+permissions:
+  contents: read
+
+# 同時に複数動かさない(無料枠の節約)。
+concurrency:
+  group: mobile-smoke-test
+  cancel-in-progress: false
+
+env:
+  # ローカルで使っている版と同じ。タグと、そのコミットID。
+  FLUTTER_VERSION: '3.47.2'
+  FLUTTER_COMMIT: 'd3b14c876900e553bc736ca19295fc09e3853e8e'
+
+jobs:
+  android:
+    name: Android エミュレータ
+    if: ${{ inputs.target == 'android' || inputs.target == 'both' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45 # 詰まった時に無料枠を使い切らないための上限
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Flutter を用意する(公式リポジトリのタグ固定)
+        run: |
+          git clone --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          actual="$(git -C "$RUNNER_TEMP/flutter" rev-parse HEAD)"
+          if [ "$actual" != "$FLUTTER_COMMIT" ]; then
+            echo "::error::Flutterのコミットが想定と違います(想定 $FLUTTER_COMMIT / 実際 $actual)"
+            exit 1
+          fi
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+
+      - name: Flutter の準備(利用統計はオフ)
+        run: |
+          flutter config --no-analytics
+          dart --disable-analytics
+          flutter --version
+          flutter pub get --enforce-lockfile
+
+      - name: 仮想化(KVM)を使えるようにする
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          if [ ! -e /dev/kvm ]; then
+            echo "::error::このマシンでは仮想化(KVM)が使えないため、Androidエミュレータを動かせません"
+            exit 1
+          fi
+
+      - name: ディスクの空きを増やす(使わない大きな道具を消す)
+        run: |
+          # このマシンは使い捨て。エミュレータの端末とアプリのビルドに、空きが必要なため。
+          # 前回は「端末のデータ領域に 7.2GB 必要だが、空きは 6.8GB」で起動に失敗した。
+          df -h / | tail -n 1
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h / | tail -n 1
+
+      - name: Android エミュレータを用意する(Google公式のツールで取得)
+        run: |
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          avdmanager="$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager"
+          yes | "$sdkmanager" --licenses > /dev/null || true
+          "$sdkmanager" "emulator" "platform-tools" "system-images;android-34;google_apis;x86_64"
+
+          # エミュレータ本体(qemu)が必要とするOSの部品(libpulse0)を入れる(Ubuntu公式パッケージ)。
+          # 入っていないと、エミュレータが起動直後に落ちる(前回の実行のログで確認)。
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libpulse0
+          echo "--- 足りない部品の確認(何も出なければ不足なし) ---"
+          ldd "$ANDROID_HOME/emulator/qemu/linux-x86_64/qemu-system-x86_64" | grep "not found" || echo "足りない部品はありません"
+
+          # 端末(AVD)の保管場所を固定する。作る側(avdmanager)と使う側(エミュレータ)が
+          # 同じ場所を見るようにするため。前回は「端末 ci が見つからない」と出て落ちた。
+          mkdir -p "$RUNNER_TEMP/avd"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/avd"
+          echo "ANDROID_AVD_HOME=$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
+          echo no | "$avdmanager" create avd --force -n ci -k "system-images;android-34;google_apis;x86_64" -d pixel_6
+          echo "--- 作った端末の確認 ---"
+          "$avdmanager" list avd
+          if [ ! -f "$ANDROID_AVD_HOME/ci.ini" ]; then
+            echo "::error::端末(ci)が作られていません"
+            find / -name "ci.ini" 2>/dev/null | head -n 5 || true
+            exit 1
+          fi
+
+          # 端末のデータ領域を 2GB に小さくする(既定の 7.2GB は、このマシンの空きに収まらない)。
+          # 確認用のアプリと数MBのデータだけなので、2GBで足りる。
+          config="$ANDROID_AVD_HOME/ci.avd/config.ini"
+          sed -i '/^disk.dataPartition.size=/d' "$config"
+          echo "disk.dataPartition.size=2G" >> "$config"
+          grep "dataPartition" "$config"
+          df -h / | tail -n 1
+
+      - name: エミュレータを起動する
+        run: |
+          emulator="$ANDROID_HOME/emulator/emulator"
+          adb="$ANDROID_HOME/platform-tools/adb"
+
+          # 起動前の下調べ(失敗した時に原因が分かるよう、状況をログに出しておく)
+          echo "--- 下調べ ---"
+          ls -l /dev/kvm || true
+          id
+          "$emulator" -version 2>&1 | head -n 5 || true
+          "$emulator" -list-avds || true
+          "$emulator" -accel-check || true
+
+          echo "--- 起動 ---"
+          nohup "$emulator" -avd ci -no-window -no-audio -no-snapshot -no-boot-anim -no-metrics -verbose \
+            -gpu swiftshader_indirect -camera-back none -camera-front none > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          emulator_pid=$!
+
+          # 最大 約7分半、5秒ごとに確認する(永遠には待たない)。
+          # エミュレータ本体が途中で終了していたら、待たずにすぐ原因のログを出して止める。
+          for i in $(seq 1 90); do
+            if ! kill -0 "$emulator_pid" 2>/dev/null; then
+              echo "::error::エミュレータが途中で終了しました(${i}回目の確認)"
+              tail -n 80 "$RUNNER_TEMP/emulator.log"
+              exit 1
+            fi
+            if [ "$(timeout 10 "$adb" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; then
+              echo "起動しました(${i}回目の確認)"
+              "$adb" devices
+              exit 0
+            fi
+            sleep 5
+          done
+
+          echo "::error::エミュレータが約7分待っても起動しませんでした"
+          "$adb" devices || true
+          tail -n 80 "$RUNNER_TEMP/emulator.log"
+          exit 1
+
+      - name: ビルドが使うメモリを抑え、マシンの状態を記録し始める
+        run: |
+          # マシンのメモリは7GB。エミュレータ(約2.5GB)とアプリのビルドが同居するので、ビルドの上限を抑える。
+          # (ホームの設定は、プロジェクト内の設定(上限8GB)より優先される)
+          mkdir -p "$HOME/.gradle"
+          echo "org.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=1g" >> "$HOME/.gradle/gradle.properties"
+          # 5回目の実行で、次のステップが固まり、ログも残らなかった。固まった時の手がかりとして、
+          # 15秒ごとに、メモリの状態と重い処理の一覧を記録する(最後に成果物として保存する)。
+          mkdir -p "$RUNNER_TEMP/diag"
+          nohup bash -c 'while true; do date; free -m; uptime; ps aux --sort=-%mem | head -n 6; echo; sleep 15; done' > "$RUNNER_TEMP/diag/machine.log" 2>&1 &
+
+      - name: アプリを動かして、画面を撮る
+        # 固まった時に、マシンごと応答しなくなる前にこのステップだけ止めて、後の保存ステップを動かすための上限
+        timeout-minutes: 25
+        run: |
+          set -o pipefail
+          flutter drive \
+            --driver=test_driver/integration_test.dart \
+            --target=integration_test/app_smoke_test.dart \
+            -d emulator-5554 2>&1 | tee "$RUNNER_TEMP/diag/drive.log"
+
+      - name: 診断情報をまとめる(成功でも失敗でも動く)
+        if: ${{ always() }}
+        run: |
+          cp "$RUNNER_TEMP/emulator.log" "$RUNNER_TEMP/diag/emulator.log" || true
+          free -m > "$RUNNER_TEMP/diag/free-at-end.txt" || true
+          df -h / > "$RUNNER_TEMP/diag/df-at-end.txt" || true
+          sudo dmesg 2>/dev/null | tail -n 100 > "$RUNNER_TEMP/diag/dmesg.txt" || true
+
+      - name: スクリーンショットを保存する(3日で削除)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: screenshots-android
+          path: app/build/screenshots
+          retention-days: 3
+          if-no-files-found: warn
+
+      - name: 診断情報を保存する(3日で削除)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: diagnostics-android
+          path: ${{ runner.temp }}/diag
+          retention-days: 3
+          if-no-files-found: warn
+
+  ios:
+    name: iPhone シミュレータ
+    if: ${{ inputs.target == 'ios' || inputs.target == 'both' }}
+    runs-on: macos-15
+    # macOS は単価が高い(Linuxの約10倍)ので、上限を短めにする(40分で約$2.5)
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Flutter を用意する(公式リポジトリのタグ固定)
+        run: |
+          git clone --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          actual="$(git -C "$RUNNER_TEMP/flutter" rev-parse HEAD)"
+          if [ "$actual" != "$FLUTTER_COMMIT" ]; then
+            echo "::error::Flutterのコミットが想定と違います(想定 $FLUTTER_COMMIT / 実際 $actual)"
+            exit 1
+          fi
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+
+      - name: Flutter の準備(利用統計はオフ)
+        run: |
+          flutter config --no-analytics
+          dart --disable-analytics
+          flutter --version
+          flutter pub get --enforce-lockfile
+
+      - name: マシンの状態を確かめる(Xcodeの版・ディスクの空き)
+        run: |
+          mkdir -p "$RUNNER_TEMP/diag"
+          xcodebuild -version
+          df -h / | tail -n 1
+
+      - name: iPhone シミュレータを選んで起動する
+        run: |
+          # 機種を固定する。iOS 18系(標準のXcode 16.4と同じ世代)の「iPhone 16 Pro」(幅402pt)。
+          # 無ければ「iPhone 16」(幅393pt)。小さい機種(iPhone SE など)や、新しすぎる世代は避ける。
+          # jq は「iOS 18系の、名前が一致する機種」を「ランタイム名 UDID」の行にするだけ。
+          # 最新のランタイムを選ぶ並べ替えと取り出しは、sort / tail / awk で行う。
+          pick() {
+            xcrun simctl list devices available -j \
+              | jq -r --arg name "$1" '.devices | to_entries[] | select(.key | test("iOS-18")) | .key as $k | .value[] | select(.name == $name) | "\($k) \(.udid)"' \
+              | sort | tail -n 1 | awk '{print $2}'
+          }
+          udid="$(pick 'iPhone 16 Pro')"
+          if [ -z "$udid" ]; then udid="$(pick 'iPhone 16')"; fi
+          if [ -z "$udid" ]; then
+            echo "::error::使えるiPhoneシミュレータ(iOS 18系の iPhone 16 Pro / 16)が見つかりません"
+            xcrun simctl list devices available
+            exit 1
+          fi
+          echo "使うシミュレータ: $udid"
+          xcrun simctl list devices available | grep "$udid" || true
+          xcrun simctl boot "$udid" || true
+          xcrun simctl bootstatus "$udid" -b
+          echo "SIM_UDID=$udid" >> "$GITHUB_ENV"
+
+      - name: Flutter がシミュレータを認識しているか確かめる(ビルドの前に、無駄な課金を避ける)
+        run: |
+          flutter devices | tee "$RUNNER_TEMP/diag/devices.txt"
+          if ! grep -q "$SIM_UDID" "$RUNNER_TEMP/diag/devices.txt"; then
+            echo "::error::Flutter が、起動したシミュレータ($SIM_UDID)を認識していません"
+            exit 1
+          fi
+
+      - name: マシンの状態を記録し始める(固まった時の手がかり)
+        run: |
+          # 15秒ごとに、メモリ・ディスク・重い処理の一覧を記録する(最後に成果物として保存する)。
+          nohup bash -c 'while true; do date; vm_stat | head -n 6; sysctl vm.swapusage; df -h / | tail -n 1; top -l 1 -n 5 -o mem | tail -n 7; echo; sleep 15; done' > "$RUNNER_TEMP/diag/machine.log" 2>&1 &
+
+      - name: アプリを動かして、画面を撮る
+        # 固まった時に、マシンごと応答しなくなる前にこのステップだけ止めて、後の保存ステップを動かすための上限
+        timeout-minutes: 25
+        run: |
+          set -o pipefail
+          flutter drive \
+            --driver=test_driver/integration_test.dart \
+            --target=integration_test/app_smoke_test.dart \
+            -d "$SIM_UDID" 2>&1 | tee "$RUNNER_TEMP/diag/drive.log"
+
+      - name: 診断情報をまとめる(成功でも失敗でも動く)
+        if: ${{ always() }}
+        run: |
+          df -h / > "$RUNNER_TEMP/diag/df-at-end.txt" || true
+          xcrun simctl list devices > "$RUNNER_TEMP/diag/simctl-devices.txt" || true
+          # アプリがクラッシュしていれば、その記録(個人情報は入らない。クラウドのマシン上のものだけ)
+          cp "$HOME"/Library/Logs/DiagnosticReports/* "$RUNNER_TEMP/diag/" 2>/dev/null || true
+
+      - name: スクリーンショットを保存する(3日で削除)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: screenshots-ios
+          path: app/build/screenshots
+          retention-days: 3
+          if-no-files-found: warn
+
+      - name: 診断情報を保存する(3日で削除)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: diagnostics-ios
+          path: ${{ runner.temp }}/diag
+          retention-days: 3
+          if-no-files-found: warn
